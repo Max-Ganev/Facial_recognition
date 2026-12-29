@@ -1,131 +1,79 @@
-"""
-From-scratch eigenfaces face recognizer (PCA on raw pixel vectors).
-"""
+"""Face recognition with OpenCV's pretrained models: YuNet finds faces, SFace compares them."""
 import os
-import numpy as np  # type: ignore[import-not-found]
-from utils import preprocess_image, IMG_SIZE
+import urllib.request
 
-N_PIXELS = IMG_SIZE[0] * IMG_SIZE[1]
-DATASET_DIR = "dataset"
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
 
-# Tune this after re-running preprocess.py with the fixed (matching) resize
-# logic -- distances will shift once training/inference preprocessing agree.
-THRESHOLD = 3000.0
+HERE = os.path.dirname(os.path.abspath(__file__))
+MODEL_SITE = "https://github.com/opencv/opencv_zoo/raw/main/models/"
+DETECTOR = "face_detection_yunet/face_detection_yunet_2023mar.onnx"
+RECOGNIZER = "face_recognition_sface/face_recognition_sface_2021dec.onnx"
+SAME_PERSON = 0.363  # OpenCV's suggested similarity for "same person"
+
+
+def get_model(address):
+    """Return the model file's path, downloading it the first time."""
+    path = os.path.join(HERE, os.path.basename(address))
+    if not os.path.exists(path):
+        print("Downloading", os.path.basename(address), "...")
+        urllib.request.urlretrieve(MODEL_SITE + address, path + ".part")
+        os.replace(path + ".part", path)
+    return path
+
+
+def read_photo(path):
+    image = ImageOps.exif_transpose(Image.open(path)).convert("RGB")  # fix phone rotation
+    image.thumbnail((1000, 1000))
+    return cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
 
 
 class FaceRecognizer:
-    def __init__(self, dataset_dir=DATASET_DIR, threshold=THRESHOLD):
-        self.threshold = threshold
+    def __init__(self):
+        if not hasattr(cv2, "FaceRecognizerSF"):
+            raise RuntimeError('This needs OpenCV 4: pip install "opencv-python<5"')
+        self.detector = cv2.FaceDetectorYN.create(get_model(DETECTOR), "", (320, 320), 0.8)
+        self.model = cv2.FaceRecognizerSF.create(get_model(RECOGNIZER), "")
+        self.names, self.features = [], []
 
-        if not os.path.exists(dataset_dir):
-            raise FileNotFoundError(
-                f"'{dataset_dir}' not found. Add photos to 'raw_dataset' and "
-                f"run preprocess.py first."
-            )
+    def find_faces(self, image):
+        self.detector.setInputSize((image.shape[1], image.shape[0]))
+        faces = self.detector.detect(image)[1]
+        return [] if faces is None else faces
 
-        image_files = sorted(
-            f for f in os.listdir(dataset_dir)
-            if f.lower().endswith(('.png', '.jpg', '.jpeg'))
-        )
-        if not image_files:
-            raise ValueError(f"No images found in '{dataset_dir}'. Run preprocess.py first.")
+    def describe(self, image, face):
+        """Line the face up, then turn it into 128 numbers."""
+        feature = self.model.feature(self.model.alignCrop(image, face))[0]
+        return feature / np.linalg.norm(feature)
 
-        self.labels = []
-        data_matrix = np.zeros((N_PIXELS, len(image_files)))
-        for i, filename in enumerate(image_files):
-            data_matrix[:, i] = self._load_vector(os.path.join(dataset_dir, filename))
-            # Assumes filenames like "alice_01.jpg" -> label "alice"
-            self.labels.append(filename.split('_')[0])
+    def load_photos(self, folder):
+        """Learn every face in a folder and return how many were found."""
+        os.makedirs(folder, exist_ok=True)
+        self.names, self.features = [], []
+        for filename in sorted(os.listdir(folder)):
+            stem, extension = os.path.splitext(filename)
+            if extension.lower() not in (".jpg", ".jpeg", ".png"):
+                continue
+            image = read_photo(os.path.join(folder, filename))
+            faces = self.find_faces(image)
+            if len(faces) == 0:  # a tightly cropped photo needs a border
+                pad = max(image.shape[:2]) // 4
+                image = cv2.copyMakeBorder(image, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+                faces = self.find_faces(image)
+            if len(faces) == 0:
+                print("Skipped, no face found:", filename)
+                continue
+            # "alex_2" and "alex" are both named alex
+            head, _, number = stem.rpartition("_")
+            self.names.append(head if head and number.isdigit() else stem)
+            biggest = max(faces, key=lambda f: f[2] * f[3])
+            self.features.append(self.describe(image, biggest))
+        return len(self.names)
 
-        self.num_images = len(image_files)
-        self.mean_face = np.mean(data_matrix, axis=1, keepdims=True)
-        A = data_matrix - self.mean_face
-
-        # A.T @ A is symmetric -> use eigh, not eig.
-        # eig() doesn't assume symmetry and can return complex eigenvalues/
-        # eigenvectors due to floating point noise, which silently corrupts
-        # the eigenfaces below (norms, sorting, etc. all behave oddly on
-        # complex numbers that should have been real).
-        L = A.T @ A
-        eigenvalues, eigenvectors_L = np.linalg.eigh(L)
-
-        sorted_indices = np.argsort(eigenvalues)[::-1]
-        eigenvalues = eigenvalues[sorted_indices]
-        eigenvectors_L = eigenvectors_L[:, sorted_indices]
-
-        # Mean-subtracted data has rank <= num_images - 1, so the smallest
-        # eigenvalue(s) are ~0 numerical noise, not real variance directions.
-        # Normalizing their eigenvectors would inject noise into the basis.
-        keep = eigenvalues > 1e-6
-        eigenvectors_L = eigenvectors_L[:, keep]
-
-        eigenfaces = A @ eigenvectors_L
-        eigenfaces = eigenfaces / np.linalg.norm(eigenfaces, axis=0)
-
-        self.eigenfaces = eigenfaces
-        self.dataset_weights = eigenfaces.T @ A
-
-    @staticmethod
-    def _load_vector(path):
-        img = preprocess_image(path)
-        return np.array(img, dtype=np.float64).flatten()
-
-    def identify(self, test_path, verbose=False):
-        test_vector = self._load_vector(test_path).reshape(-1, 1)
-        normalized_test = test_vector - self.mean_face
-        test_weights = self.eigenfaces.T @ normalized_test
-
-        distances = np.linalg.norm(self.dataset_weights - test_weights, axis=0)
-
-        if verbose:
-            for label, dist in zip(self.labels, distances):
-                print(f"Distance to {label}: {dist:.2f}")
-
-        match_index = int(np.argmin(distances))
-        min_distance = float(distances[match_index])
-
-        if min_distance > self.threshold:
-            return "Access Denied", min_distance
-        return self.labels[match_index], min_distance
-
-
-# --- Module-level convenience API -------------------------------------
-# Kept so existing code (`from app import identify`) doesn't need to change.
-# The model is now built lazily on first use instead of at import time, so
-# importing this module no longer crashes just because the dataset is
-# missing -- you only get an error when you actually try to identify().
-_recognizer = None
-
-
-def _get_recognizer():
-    global _recognizer
-    if _recognizer is None:
-        _recognizer = FaceRecognizer()
-    return _recognizer
-
-
-def identify(test_path):
-    name, _ = _get_recognizer().identify(test_path)
-    return name
-
-
-def load_vector(path):
-    return _get_recognizer()._load_vector(path)
-
-
-if __name__ == "__main__":
-    # Quick sanity check: run every training image back through identify()
-    # and confirm it matches itself. Good smoke test after any threshold
-    # or preprocessing change.
-    rec = FaceRecognizer()
-    correct = 0
-    for filename in sorted(os.listdir(DATASET_DIR)):
-        if not filename.lower().endswith(('.png', '.jpg', '.jpeg')):
-            continue
-        path = os.path.join(DATASET_DIR, filename)
-        expected = filename.split('_')[0]
-        name, dist = rec.identify(path, verbose=False)
-        ok = (name == expected)
-        correct += ok
-        print(f"{filename}: predicted={name} expected={expected} dist={dist:.1f} {'OK' if ok else 'MISMATCH'}")
-    print(f"\n{correct}/{rec.num_images} self-matched correctly.")
+    def identify(self, image, face):
+        """Return the closest name and a 0-100 match score."""
+        similarity = np.array(self.features) @ self.describe(image, face)
+        best = int(np.argmax(similarity))
+        score = 100.0 / (1.0 + np.exp(-12 * (similarity[best] - SAME_PERSON)))
+        return self.names[best], float(score)
